@@ -844,21 +844,44 @@ function onTrackTraceChange() {
 function useTrackTrace() {
   return document.getElementById('runTrackTrace').checked;
 }
-// Salted and avalanche-mixed so this does not correlate with itemTypeFor.
-// A plain polynomial hash over the same ids leaves the low bits correlated,
-// which skewed one item type towards track-and-trace; the final mix spreads it.
-function isTrackTrace(itemExtId, enabled) {
-  if (!enabled) return false;
-  const s = 'tt:' + itemExtId;
+// 32-bit hash with an avalanche step. The mix matters: a plain polynomial hash
+// over these near-identical ids leaves the low bits correlated, so two salted
+// draws would track each other (one item type ended up 45% track-and-trace
+// instead of a third). With the mix, different salts are independent.
+function mixHash(s) {
   let h = 0;
   for (let i = 0; i < s.length; i++) h = (h * 37 + s.charCodeAt(i)) >>> 0;
   h ^= h >>> 15; h = Math.imul(h, 0x2545f491) >>> 0; h ^= h >>> 13;
-  return h % TRACK_TRACE_SHARE === 0;
+  return h >>> 0;
+}
+function isTrackTrace(itemExtId, enabled) {
+  return !!enabled && mixHash('tt:' + itemExtId) % TRACK_TRACE_SHARE === 0;
 }
 // <TracknTrace> sits between <ItemType> and <Container>.
 function trackTraceXml(itemExtId, enabled) {
   return isTrackTrace(itemExtId, enabled)
     ? `\n            <TracknTrace>true</TracknTrace>` : '';
+}
+
+// ── Serial ─────────────────────────────────────────────────
+// Only track-and-trace items can carry one, and only some of them do, so a
+// demo covers both "serial already known" and "driver has to capture one".
+const SERIAL_SHARE = 2;                                 // 1 in N of the T&T items
+const SERIAL_CHARS = '0123456789ABCDEFGHJKLMNPQRSTUVWXYZ';  // no I/O, they misread
+
+function serialFor(itemExtId, trackTrace) {
+  if (!isTrackTrace(itemExtId, trackTrace)) return '';
+  if (mixHash('sn:' + itemExtId) % SERIAL_SHARE !== 0) return '';
+  let out = '';
+  for (let i = 0; i < 10; i++)
+    out += SERIAL_CHARS[mixHash('sn' + i + ':' + itemExtId) % SERIAL_CHARS.length];
+  return 'SN' + out;
+}
+// <Serial> comes BEFORE <Status> in the ItemImport sequence, unlike the other
+// optional fields this app emits.
+function serialXml(itemExtId, trackTrace) {
+  const s = serialFor(itemExtId, trackTrace);
+  return s ? `\n            <Serial>${s}</Serial>` : '';
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -1611,24 +1634,25 @@ function itemsBlock(svc, extId, useContainers=false, itemTypes=[], trackTrace=fa
   const ctnId = `item_${extId}_1`;
   for (let i=1;i<=svc.items;i++) {
     const itemExtId = `item_${extId}_${i}`;
+    const serXml    = serialXml(itemExtId, trackTrace);
     const typeXml   = itemTypeXml(itemExtId, itemTypes);
     const ttXml     = trackTraceXml(itemExtId, trackTrace);
     if (withContainer && i===1)
       xml+=`\n          <ItemImport>
-            <ExternalId>${itemExtId}</ExternalId>
+            <ExternalId>${itemExtId}</ExternalId>${serXml}
             <Status>New</Status>${typeXml}${ttXml}
             <IsContainer>true</IsContainer>
           </ItemImport>`;
     else if (withContainer)
       xml+=`\n          <ItemImport>
-            <ExternalId>${itemExtId}</ExternalId>
+            <ExternalId>${itemExtId}</ExternalId>${serXml}
             <Status>New</Status>${typeXml}${ttXml}
             <Container>${ctnId}</Container>
             <IsContainer>false</IsContainer>
           </ItemImport>`;
     else
       xml+=`\n          <ItemImport>
-            <ExternalId>${itemExtId}</ExternalId>
+            <ExternalId>${itemExtId}</ExternalId>${serXml}
             <Status>New</Status>${typeXml}${ttXml}
           </ItemImport>`;
   }
@@ -1647,18 +1671,19 @@ function itemsBlock_IT(delExtId, colExtId, colItems, useContainers=false, itemTy
   const ctnId = `item_${delExtId}_1`;
   for (let i=1;i<=colItems;i++) {
     const itemExtId = `item_${delExtId}_${i}`;
+    const serXml    = serialXml(itemExtId, trackTrace);
     const typeXml   = itemTypeXml(itemExtId, itemTypes);
     const ttXml     = trackTraceXml(itemExtId, trackTrace);
     if (withContainer && i===1)
       xml+=`\n          <ItemImport>
-            <ExternalId>${itemExtId}</ExternalId>
+            <ExternalId>${itemExtId}</ExternalId>${serXml}
             <Status>New</Status>${typeXml}${ttXml}
             <IsContainer>true</IsContainer>
             <InternalTransferExternalId>${escX(colExtId)}</InternalTransferExternalId>
           </ItemImport>`;
     else if (withContainer)
       xml+=`\n          <ItemImport>
-            <ExternalId>${itemExtId}</ExternalId>
+            <ExternalId>${itemExtId}</ExternalId>${serXml}
             <Status>New</Status>${typeXml}${ttXml}
             <Container>${ctnId}</Container>
             <IsContainer>false</IsContainer>
@@ -1666,7 +1691,7 @@ function itemsBlock_IT(delExtId, colExtId, colItems, useContainers=false, itemTy
           </ItemImport>`;
     else
       xml+=`\n          <ItemImport>
-            <ExternalId>${itemExtId}</ExternalId>
+            <ExternalId>${itemExtId}</ExternalId>${serXml}
             <Status>New</Status>${typeXml}${ttXml}
             <InternalTransferExternalId>${escX(colExtId)}</InternalTransferExternalId>
           </ItemImport>`;
