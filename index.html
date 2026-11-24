@@ -420,6 +420,11 @@
               <input type="checkbox" id="runTrackTrace" onchange="onTrackTraceChange()" style="accent-color:#19427C;width:14px;height:14px"/>
               <label for="runTrackTrace" style="font-size:12px;font-weight:600;color:#34495e;cursor:pointer">Track and trace items</label>
             </div>
+            <div class="allow-unknown-row" style="margin-top:4px">
+              <input type="checkbox" id="runAllServiceTypes" onchange="onAllServiceTypesChange()" style="accent-color:#19427C;width:14px;height:14px"/>
+              <label for="runAllServiceTypes" style="font-size:12px;font-weight:600;color:#34495e;cursor:pointer">All service types</label>
+            </div>
+            <div id="all-svc-hint" style="display:none;font-size:9.5px;line-height:1.3;color:#95a5a6;margin-top:2px;padding-left:2px">Quick run covers every delivery and collection type</div>
             <!-- Destination site — only for long-distance runs -->
             <div class="form-group" id="dest-site-wrap" style="display:none;margin-top:8px;margin-bottom:0">
               <label>Destination Site *</label>
@@ -641,8 +646,14 @@ const emptyColAct = () => ({
   link:      { enabled:false, url:'' },
 });
 
-const newDel = () => ({ svcId:S.nextSvcId++, items:1, pta:'', internalTransferSrcId:null, isMandatory:false, actions:emptyDelAct() });
-const newCol = () => ({ svcId:S.nextSvcId++, items:1, isInternalTransfer:false, allowUnknown:false, pta:'', isMandatory:false, actions:emptyColAct() });
+// Service types — the full enumerations from StandardImport v4.17.
+// InternalTransfer is reached through the collection's own IT checkbox, which
+// still takes precedence, so it is not offered again as a plain type here.
+const DELIVERY_TYPES   = ['Delivery', 'ADR', 'Express', 'Virtual'];
+const COLLECTION_TYPES = ['Collection', 'PickAndReturn', 'AdminCollection', 'InternalTransfer'];
+
+const newDel = () => ({ svcId:S.nextSvcId++, items:1, pta:'', internalTransferSrcId:null, isMandatory:false, deliveryType:'Delivery', actions:emptyDelAct() });
+const newCol = () => ({ svcId:S.nextSvcId++, items:1, isInternalTransfer:false, allowUnknown:false, pta:'', isMandatory:false, collectionType:'Collection', actions:emptyColAct() });
 
 // ══════════════════════════════════════════════════════════════
 // MAP — key-free tile providers (CARTO now watermarks without an API key)
@@ -840,6 +851,10 @@ const TRACK_TRACE_SHARE = 3;   // 1 in N items
 
 function onTrackTraceChange() {
   if (S.step === 3) buildXML();
+}
+function onAllServiceTypesChange() {
+  const on = document.getElementById('runAllServiceTypes').checked;
+  document.getElementById('all-svc-hint').style.display = on ? '' : 'none';
 }
 function useTrackTrace() {
   return document.getElementById('runTrackTrace').checked;
@@ -1721,7 +1736,7 @@ function genDelivery(stop, svc, stopSeq, svcSeq, runId, sid, dt, colInfoMap={}, 
           <GeofencingThreshold>50</GeofencingThreshold>
         </GPSPoints>
         <Status>New</Status>
-        <DeliveryType>Delivery</DeliveryType>${svc.isMandatory ? `
+        <DeliveryType>${escX(svc.deliveryType || 'Delivery')}</DeliveryType>${svc.isMandatory ? `
         <IsMandatory>true</IsMandatory>` : ''}${items}${genActions(svc,'del')}
       </DeliveryImport>`;
 }
@@ -1746,7 +1761,7 @@ function genCollection(stop, svc, stopSeq, svcSeq, runId, sid, dt, useContainers
           <GeofencingThreshold>50</GeofencingThreshold>
         </GPSPoints>
         <Status>New</Status>
-        <CollectionType>${svc.isInternalTransfer ? 'InternalTransfer' : 'Collection'}</CollectionType>${svc.isMandatory ? `
+        <CollectionType>${svc.isInternalTransfer ? 'InternalTransfer' : escX(svc.collectionType || 'Collection')}</CollectionType>${svc.isMandatory ? `
         <IsMandatory>true</IsMandatory>` : ''}
         <AllowCollectingUnknownItems>${svc.allowUnknown ? 'true' : 'false'}</AllowCollectingUnknownItems>${itemsBlock(svc,extId,useContainers,itemTypes,trackTrace)}${genActions(svc,'col')}
       </CollectionImport>`;
@@ -2048,8 +2063,10 @@ function resetApp() {
   document.getElementById('runLongDistance').checked = false;
   document.getElementById('runItemTypes').checked = false;
   document.getElementById('runTrackTrace').checked = false;
+  document.getElementById('runAllServiceTypes').checked = false;
   onLongDistanceChange();
   onItemTypesChange();
+  onAllServiceTypesChange();
   document.getElementById('site-coords-wrap').style.display = 'none';
   document.getElementById('p1-warn').style.display = 'none';
   document.getElementById('api-response').style.display = 'none';
@@ -2191,6 +2208,19 @@ function createQuickRun() {
     }),
   ];
 
+  // 6b. "All service types" — plan one service per type, dealt round-robin
+  // across the stops so every type appears even with fewer stops than types.
+  const allSvcTypes = document.getElementById('runAllServiceTypes').checked;
+  let typePlan = null;
+  if (allSvcTypes) {
+    const wanted = [
+      ...DELIVERY_TYPES.map(t   => ({ kind:'del', type:t })),
+      ...COLLECTION_TYPES.map(t => ({ kind:'col', type:t })),
+    ];
+    typePlan = Array.from({ length: numStops }, () => []);
+    wanted.forEach((s, k) => typePlan[k % numStops].push(s));
+  }
+
   // 7. Build stops
   S.step = 2; // markers need step 2 icon context
   let lastITColSvcId = null;
@@ -2203,14 +2233,30 @@ function createQuickRun() {
     marker.on('click', () => openModal(id));
 
     let custName, deliveries, collections;
-    if (numStops % 5 === 0 && i % 5 === 3) {
+    // Stops beyond the typed ones fall through to the normal templates, so no
+    // stop is ever left without a service.
+    if (typePlan && typePlan[i].length) {
+      // One service per type, several on a stop when types outnumber stops
+      custName = getName(i);
+      deliveries = typePlan[i].filter(s => s.kind === 'del').map(s => {
+        const acts = emptyDelAct(); acts.signature.enabled = true;
+        return { svcId: S.nextSvcId++, items: 2, pta: '', internalTransferSrcId: null,
+                 isMandatory: false, deliveryType: s.type, actions: acts };
+      });
+      collections = typePlan[i].filter(s => s.kind === 'col').map(s => {
+        const acts = emptyColAct(); acts.comment.enabled = true; acts.comment.tooltip = 'Anything to report?';
+        return { svcId: S.nextSvcId++, items: 2, isInternalTransfer: s.type === 'InternalTransfer',
+                 allowUnknown: s.type === 'Collection', pta: '', isMandatory: false,
+                 collectionType: s.type, actions: acts };
+      });
+    } else if (!typePlan && numStops % 5 === 0 && i % 5 === 3) {
       // InternalTransfer collection stop (4th of each group of 5)
       custName = getName(i);
       const itColSvcId = S.nextSvcId++;
       lastITColSvcId = itColSvcId;
       deliveries = [];
       collections = [{ svcId: itColSvcId, items: 2, isInternalTransfer: true, allowUnknown: false, pta: '', actions: emptyColAct() }];
-    } else if (numStops % 5 === 0 && i % 5 === 4 && lastITColSvcId !== null) {
+    } else if (!typePlan && numStops % 5 === 0 && i % 5 === 4 && lastITColSvcId !== null) {
       // Delivery linked to IT collection (5th of each group of 5)
       custName = getName(i);
       deliveries = [{ svcId: S.nextSvcId++, items: 2, pta: '', internalTransferSrcId: lastITColSvcId, actions: emptyDelAct() }];
@@ -2240,6 +2286,20 @@ function createQuickRun() {
     reverseGeocode(lat, lng, ({ display, parsed }) => {
       stop.address = display; stop.addrParsed = parsed;
     });
+  }
+
+  // 7a0. Pair the InternalTransfer collection with a delivery, the way a real
+  // internal transfer works: the delivery's items point back at the collection.
+  if (typePlan) {
+    const itCol = S.stops.flatMap((s, si) => s.collections.map(c => ({ c, si })))
+                         .find(({ c }) => c.isInternalTransfer);
+    if (itCol) {
+      const dels = S.stops.flatMap((s, si) => s.deliveries.map(d => ({ d, si })));
+      // Prefer a later stop; on a one-stop run settle for the same stop so the
+      // internal transfer is still exercised.
+      const target = dels.find(({ si }) => si > itCol.si) || dels[0];
+      if (target) target.d.internalTransferSrcId = itCol.c.svcId;
+    }
   }
 
   // 7a. Always ship one mandatory delivery in the demo
