@@ -478,7 +478,8 @@
         <!-- Collapsible XML preview with Copy/Download in header -->
         <div style="border:1.5px solid #b8cfec;border-radius:7px;overflow:hidden;margin-bottom:4px">
           <div style="background:#f0f6ff;display:flex;align-items:center;padding:0 4px 0 12px;gap:4px">
-            <span style="flex:1;font-size:12px;font-weight:700;color:#19427C;">&#128196; XML Preview</span>
+            <span style="flex:1;font-size:12px;font-weight:700;color:#19427C;">&#128196; XML Preview<span id="xml-custom-badge" style="display:none;margin-left:6px;font-size:9.5px;font-weight:800;color:#9a7d0a;background:#fffdf5;border:1px solid #f5c842;border-radius:4px;padding:1px 5px;vertical-align:middle">CUSTOM</span></span>
+            <button onclick="toggleXmlEdit()" id="xml-edit-btn" title="Paste or edit the XML that will be sent" style="padding:5px 10px;font-size:11px;font-weight:700;border:1.5px solid #b8cfec;border-radius:5px;background:white;color:#19427C;cursor:pointer;white-space:nowrap;margin:5px 0;" onmouseover="this.style.background='#e8f0fb'" onmouseout="this.style.background='white'">&#9998; Edit</button>
             <button onclick="copyXML()" style="padding:5px 10px;font-size:11px;font-weight:700;border:1.5px solid #b8cfec;border-radius:5px;background:white;color:#19427C;cursor:pointer;white-space:nowrap;margin:5px 0;" onmouseover="this.style.background='#e8f0fb'" onmouseout="this.style.background='white'">&#128203; Copy</button>
             <button onclick="downloadXML()" style="padding:5px 10px;font-size:11px;font-weight:700;border:none;border-radius:5px;background:#d16c19;color:white;cursor:pointer;white-space:nowrap;margin:5px 0;" onmouseover="this.style.background='#b05514'" onmouseout="this.style.background='#d16c19'">&#11015; Download</button>
             <button onclick="toggleXmlPreview()" id="xml-toggle-btn" style="width:30px;height:30px;border:none;background:transparent;cursor:pointer;color:#5d6d7e;font-size:13px;display:flex;align-items:center;justify-content:center;flex-shrink:0;margin:5px 0;">
@@ -488,6 +489,9 @@
           <div id="xml-collapsible" style="display:none">
             <div id="val-result" class="val-result" style="margin:8px 10px 0"></div>
             <div class="xml-area" id="xml-preview" style="margin:6px 0 0;border-radius:0;max-height:340px"></div>
+            <textarea id="xml-edit" oninput="onXmlEdited()" spellcheck="false" wrap="off"
+              placeholder="Paste the XML to send here…"
+              style="display:none;width:100%;height:340px;margin:6px 0 0;padding:10px;border:none;border-top:1.5px solid #f5c842;background:#fffdf5;font-family:Consolas,'Courier New',monospace;font-size:11.5px;line-height:1.5;color:#2c3e50;resize:vertical;box-sizing:border-box;outline:none;white-space:pre;overflow:auto"></textarea>
           </div>
         </div>
 
@@ -592,6 +596,7 @@ const S = {
   lastSid: '',      // sid from last buildXML
   lastRunExtId: '',
   isQuickRun: false,
+  customXml: false, // true while the XML is hand-edited / pasted
 };
 
 const emptyAddr   = () => ({ street:'', number:'', city:'', zip:'', country:'' });
@@ -1412,7 +1417,62 @@ function setStep(n) {
 // ══════════════════════════════════════════════════════════════
 let _xmlString = '';
 
+// ── Custom XML ─────────────────────────────────────────────
+// Lets you paste or hand-edit the XML that gets sent, instead of the one the
+// route generates — handy for reproducing a bug from a customer's own file.
+// While it is on, buildXML() must not overwrite what you typed: nearly every
+// field handler calls it, so without this guard a single keystroke elsewhere
+// would wipe the pasted XML.
+function toggleXmlEdit() {
+  S.customXml ? exitXmlEdit() : enterXmlEdit();
+}
+function enterXmlEdit() {
+  S.customXml = true;
+  const ta = document.getElementById('xml-edit');
+  ta.value = _xmlString;
+  ta.style.display = '';
+  document.getElementById('xml-preview').style.display = 'none';
+  document.getElementById('xml-custom-badge').style.display = '';
+  document.getElementById('xml-edit-btn').innerHTML = '&#8630; Use generated';
+  // no point editing what you cannot see
+  if (document.getElementById('xml-collapsible').style.display === 'none') toggleXmlPreview();
+  showValidation();
+  ta.focus();
+}
+function exitXmlEdit() {
+  S.customXml = false;
+  document.getElementById('xml-edit').style.display = 'none';
+  document.getElementById('xml-preview').style.display = '';
+  document.getElementById('xml-custom-badge').style.display = 'none';
+  document.getElementById('xml-edit-btn').innerHTML = '&#9998; Edit';
+  if (S.site) buildXML();           // back to the generated output
+}
+function onXmlEdited() {
+  _xmlString = document.getElementById('xml-edit').value;
+  showValidation();
+}
+// Shared by the generated and the hand-edited paths
+function showValidation() {
+  const resEl = document.getElementById('val-result');
+  if (!resEl) return;
+  if (!_xmlString.trim()) {
+    resEl.className = 'val-result err';
+    resEl.innerHTML = '&#10060; The XML is empty.';
+    return;
+  }
+  const errs = runValidation(_xmlString);
+  if (errs.length) {
+    resEl.className = 'val-result err';
+    resEl.innerHTML = `&#10060; <strong>${errs.length} issue(s):</strong><ul>${errs.map(e=>`<li>${e}</li>`).join('')}</ul>`
+      + (S.customXml ? '<div style="margin-top:4px;font-size:10.5px">These checks only cover what this app knows how to build, so a valid file may still be flagged. You can send it anyway.</div>' : '');
+  } else {
+    resEl.className = 'val-result ok';
+    resEl.innerHTML = '&#9989; XML structure is valid and matches the ZetesChronos XSD schema.';
+  }
+}
+
 function buildXML() {
+  if (S.customXml) return;          // the XML is yours; leave it alone
   const now = new Date();
   const dt  = `${now.getFullYear()}${pad(now.getMonth()+1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
   const sid    = S.site.externalId;
@@ -1500,17 +1560,7 @@ function buildXML() {
 ${runXml}${svcBlock}
 </ZetesChronosImport>`;
 
-  // Auto-validate and show result
-  const valRes = runValidation(_xmlString);
-  const resEl  = document.getElementById('val-result');
-  if (valRes.length) {
-    resEl.className = 'val-result err';
-    resEl.innerHTML = `&#10060; <strong>${valRes.length} issue(s):</strong><ul>${valRes.map(e=>`<li>${e}</li>`).join('')}</ul>`;
-  } else {
-    resEl.className = 'val-result ok';
-    resEl.innerHTML = '&#9989; XML structure is valid and matches the ZetesChronos XSD schema.';
-  }
-
+  showValidation();
   document.getElementById('xml-preview').innerHTML = colourXML(_xmlString);
 
   const totalItems = allDel.reduce((a,{svc})=>a+svc.items,0) + allCol.reduce((a,{svc})=>a+svc.items,0);
@@ -2064,6 +2114,7 @@ function resetApp() {
   document.getElementById('runItemTypes').checked = false;
   document.getElementById('runTrackTrace').checked = false;
   document.getElementById('runAllServiceTypes').checked = false;
+  if (S.customXml) exitXmlEdit();
   onLongDistanceChange();
   onItemTypesChange();
   onAllServiceTypesChange();
@@ -2103,6 +2154,7 @@ function createQuickRun() {
   S.step = 1; S.site = null; S.stops = []; S.routeLines = [];
   S.editStopId = null; S.nextId = 1; S.nextSvcId = 1;
   S.lastDt = ''; S.lastSid = ''; S.lastRunExtId = ''; S.isQuickRun = true;
+  if (S.customXml) exitXmlEdit();   // a generated run replaces hand-edited XML
   RUN_PHASES.forEach(p => { runPhaseActions[p.key] = emptyRunPhaseAct(); });
   _xmlString = '';
   ['siteId','siteAddr','siteCoords','runDriver','runVehicle','runTagId']
@@ -2504,12 +2556,19 @@ function cancelAPI() {
 async function sendToAPI() {
   if (!_xmlString) { alert('Generate the XML first (go to step 3).'); return; }
 
-  // Never ship a run that fails our own XSD checks (field order, required fields)
+  // Never ship a generated run that fails our own XSD checks. Hand-edited XML
+  // only gets a warning: these checks model what this app builds, not the whole
+  // schema, so a perfectly valid customer file can still trip them.
   const xmlErrors = runValidation(_xmlString);
   if (xmlErrors.length) {
-    alert('The XML does not pass validation, so it was not sent:\n\n'
-      + xmlErrors.map(e => '• ' + e.replace(/&lt;/g,'<').replace(/&gt;/g,'>')).join('\n'));
-    return;
+    const list = xmlErrors.map(e => '• ' + e.replace(/&lt;/g,'<').replace(/&gt;/g,'>')).join('\n');
+    if (!S.customXml) {
+      alert('The XML does not pass validation, so it was not sent:\n\n' + list);
+      return;
+    }
+    if (!confirm('This XML does not pass our checks:\n\n' + list
+      + '\n\nThese checks only cover what this app knows how to build, so a valid '
+      + 'file may still be flagged.\n\nSend it anyway?')) return;
   }
 
   const tenantKey  = document.getElementById('api-tenant').value;
