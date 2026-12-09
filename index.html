@@ -421,6 +421,11 @@
               <label for="runTrackTrace" style="font-size:12px;font-weight:600;color:#34495e;cursor:pointer">Track and trace items</label>
             </div>
             <div class="allow-unknown-row" style="margin-top:4px">
+              <input type="checkbox" id="runQuantities" onchange="onQuantitiesChange()" style="accent-color:#19427C;width:14px;height:14px"/>
+              <label for="runQuantities" style="font-size:12px;font-weight:600;color:#34495e;cursor:pointer">Quantities</label>
+            </div>
+            <div id="qty-hint" style="display:none;font-size:9.5px;line-height:1.3;color:#95a5a6;margin-top:2px;padding-left:2px">Items get an ExpectedQuantity of 2&#8211;5; containers and serialised items stay at 1</div>
+            <div class="allow-unknown-row" style="margin-top:4px">
               <input type="checkbox" id="runAllServiceTypes" onchange="onAllServiceTypesChange()" style="accent-color:#19427C;width:14px;height:14px"/>
               <label for="runAllServiceTypes" style="font-size:12px;font-weight:600;color:#34495e;cursor:pointer">All service types</label>
             </div>
@@ -902,6 +907,30 @@ function serialFor(itemExtId, trackTrace) {
 function serialXml(itemExtId, trackTrace) {
   const s = serialFor(itemExtId, trackTrace);
   return s ? `\n            <Serial>${s}</Serial>` : '';
+}
+
+// ── Quantities ─────────────────────────────────────────────
+// Skips containers and serialised items: a serial names one physical unit and
+// a container is one box, so a quantity above 1 would contradict them. Those
+// stay implicitly at 1, which also keeps both cases in the same run.
+const QTY_MIN = 2, QTY_MAX = 5;
+
+function onQuantitiesChange() {
+  document.getElementById('qty-hint').style.display =
+    document.getElementById('runQuantities').checked ? '' : 'none';
+  if (S.step === 3) buildXML();
+}
+function useQuantities() {
+  return document.getElementById('runQuantities').checked;
+}
+function quantityFor(itemExtId, enabled, isContainer, hasSerial) {
+  if (!enabled || isContainer || hasSerial) return 0;
+  return QTY_MIN + mixHash('qty:' + itemExtId) % (QTY_MAX - QTY_MIN + 1);
+}
+// <ExpectedQuantity> sits between <TracknTrace> and <Container>.
+function quantityXml(itemExtId, enabled, isContainer, hasSerial) {
+  const q = quantityFor(itemExtId, enabled, isContainer, hasSerial);
+  return q ? `\n            <ExpectedQuantity>${q}</ExpectedQuantity>` : '';
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -1504,6 +1533,7 @@ function buildXML() {
   const useContainers = document.getElementById('runContainers').checked;
   const itemTypes     = getItemTypes();
   const trackTrace    = useTrackTrace();
+  const quantities    = useQuantities();
 
   /* ── RunImport (XSD order) ── */
   const runXml = `  <RunListImport>
@@ -1544,11 +1574,11 @@ function buildXML() {
   // ⚠ XSD order: CollectionListImport BEFORE DeliveryListImport
   let colBlock = '', delBlock = '';
   if (allCol.length) {
-    const body = allCol.map(({ stop,svc,stopSeq,svcSeq }) => genCollection(stop,svc,stopSeq,svcSeq,runExtId,sid,dt,useContainers,itemTypes,trackTrace)).join('');
+    const body = allCol.map(({ stop,svc,stopSeq,svcSeq }) => genCollection(stop,svc,stopSeq,svcSeq,runExtId,sid,dt,useContainers,itemTypes,trackTrace,quantities)).join('');
     colBlock = `\n    <CollectionListImport>${body}\n    </CollectionListImport>`;
   }
   if (allDel.length) {
-    const body = allDel.map(({ stop,svc,stopSeq,svcSeq }) => genDelivery(stop,svc,stopSeq,svcSeq,runExtId,sid,dt,colInfoMap,useContainers,itemTypes,trackTrace)).join('');
+    const body = allDel.map(({ stop,svc,stopSeq,svcSeq }) => genDelivery(stop,svc,stopSeq,svcSeq,runExtId,sid,dt,colInfoMap,useContainers,itemTypes,trackTrace,quantities)).join('');
     delBlock = `\n    <DeliveryListImport>${body}\n    </DeliveryListImport>`;
   }
 
@@ -1693,32 +1723,35 @@ function genActions(svc, type) {
   return xml ? `\n        <Actions>${xml}\n        </Actions>` : '';
 }
 
-function itemsBlock(svc, extId, useContainers=false, itemTypes=[], trackTrace=false) {
+function itemsBlock(svc, extId, useContainers=false, itemTypes=[], trackTrace=false, quantities=false) {
   let xml='';
   const withContainer = useContainers && svc.items > 1;
   const ctnId = `item_${extId}_1`;
   for (let i=1;i<=svc.items;i++) {
     const itemExtId = `item_${extId}_${i}`;
-    const serXml    = serialXml(itemExtId, trackTrace);
+    const isCtn     = withContainer && i===1;
+    const serial    = serialFor(itemExtId, trackTrace);
+    const serXml    = serial ? `\n            <Serial>${serial}</Serial>` : '';
     const typeXml   = itemTypeXml(itemExtId, itemTypes);
     const ttXml     = trackTraceXml(itemExtId, trackTrace);
-    if (withContainer && i===1)
+    const qtyXml    = quantityXml(itemExtId, quantities, isCtn, !!serial);
+    if (isCtn)
       xml+=`\n          <ItemImport>
             <ExternalId>${itemExtId}</ExternalId>${serXml}
-            <Status>New</Status>${typeXml}${ttXml}
+            <Status>New</Status>${typeXml}${ttXml}${qtyXml}
             <IsContainer>true</IsContainer>
           </ItemImport>`;
     else if (withContainer)
       xml+=`\n          <ItemImport>
             <ExternalId>${itemExtId}</ExternalId>${serXml}
-            <Status>New</Status>${typeXml}${ttXml}
+            <Status>New</Status>${typeXml}${ttXml}${qtyXml}
             <Container>${ctnId}</Container>
             <IsContainer>false</IsContainer>
           </ItemImport>`;
     else
       xml+=`\n          <ItemImport>
             <ExternalId>${itemExtId}</ExternalId>${serXml}
-            <Status>New</Status>${typeXml}${ttXml}
+            <Status>New</Status>${typeXml}${ttXml}${qtyXml}
           </ItemImport>`;
   }
   return `\n        <ItemListImport>${xml}\n        </ItemListImport>`;
@@ -1730,26 +1763,29 @@ function itemsBlock(svc, extId, useContainers=false, itemTypes=[], trackTrace=fa
 // — one container in the collection, one in the delivery — under the same
 // identity, and the backend would bind the child to the wrong container.
 // The link back to the collection is carried by InternalTransferExternalId.
-function itemsBlock_IT(delExtId, colExtId, colItems, useContainers=false, itemTypes=[], trackTrace=false) {
+function itemsBlock_IT(delExtId, colExtId, colItems, useContainers=false, itemTypes=[], trackTrace=false, quantities=false) {
   let xml='';
   const withContainer = useContainers && colItems > 1;
   const ctnId = `item_${delExtId}_1`;
   for (let i=1;i<=colItems;i++) {
     const itemExtId = `item_${delExtId}_${i}`;
-    const serXml    = serialXml(itemExtId, trackTrace);
+    const isCtn     = withContainer && i===1;
+    const serial    = serialFor(itemExtId, trackTrace);
+    const serXml    = serial ? `\n            <Serial>${serial}</Serial>` : '';
     const typeXml   = itemTypeXml(itemExtId, itemTypes);
     const ttXml     = trackTraceXml(itemExtId, trackTrace);
-    if (withContainer && i===1)
+    const qtyXml    = quantityXml(itemExtId, quantities, isCtn, !!serial);
+    if (isCtn)
       xml+=`\n          <ItemImport>
             <ExternalId>${itemExtId}</ExternalId>${serXml}
-            <Status>New</Status>${typeXml}${ttXml}
+            <Status>New</Status>${typeXml}${ttXml}${qtyXml}
             <IsContainer>true</IsContainer>
             <InternalTransferExternalId>${escX(colExtId)}</InternalTransferExternalId>
           </ItemImport>`;
     else if (withContainer)
       xml+=`\n          <ItemImport>
             <ExternalId>${itemExtId}</ExternalId>${serXml}
-            <Status>New</Status>${typeXml}${ttXml}
+            <Status>New</Status>${typeXml}${ttXml}${qtyXml}
             <Container>${ctnId}</Container>
             <IsContainer>false</IsContainer>
             <InternalTransferExternalId>${escX(colExtId)}</InternalTransferExternalId>
@@ -1757,7 +1793,7 @@ function itemsBlock_IT(delExtId, colExtId, colItems, useContainers=false, itemTy
     else
       xml+=`\n          <ItemImport>
             <ExternalId>${itemExtId}</ExternalId>${serXml}
-            <Status>New</Status>${typeXml}${ttXml}
+            <Status>New</Status>${typeXml}${ttXml}${qtyXml}
             <InternalTransferExternalId>${escX(colExtId)}</InternalTransferExternalId>
           </ItemImport>`;
   }
@@ -1765,11 +1801,11 @@ function itemsBlock_IT(delExtId, colExtId, colItems, useContainers=false, itemTy
 }
 
 // DeliveryImport — XSD order
-function genDelivery(stop, svc, stopSeq, svcSeq, runId, sid, dt, colInfoMap={}, useContainers=false, itemTypes=[], trackTrace=false) {
+function genDelivery(stop, svc, stopSeq, svcSeq, runId, sid, dt, colInfoMap={}, useContainers=false, itemTypes=[], trackTrace=false, quantities=false) {
   const extId  = `del_${sid}_${dt}_${stopSeq}_${svcSeq}`;
   const stopId = escX(stop.customerName);
   const itSrc  = svc.internalTransferSrcId ? colInfoMap[svc.internalTransferSrcId] : null;
-  const items  = itSrc ? itemsBlock_IT(extId, itSrc.extId, itSrc.items, useContainers, itemTypes, trackTrace) : itemsBlock(svc, extId, useContainers, itemTypes, trackTrace);
+  const items  = itSrc ? itemsBlock_IT(extId, itSrc.extId, itSrc.items, useContainers, itemTypes, trackTrace, quantities) : itemsBlock(svc, extId, useContainers, itemTypes, trackTrace, quantities);
   return `
       <DeliveryImport>
         <SiteId>${escX(sid)}</SiteId>
@@ -1792,7 +1828,7 @@ function genDelivery(stop, svc, stopSeq, svcSeq, runId, sid, dt, colInfoMap={}, 
 }
 
 // CollectionImport — XSD order (AllowCollectingUnknownItems after CollectionType)
-function genCollection(stop, svc, stopSeq, svcSeq, runId, sid, dt, useContainers=false, itemTypes=[], trackTrace=false) {
+function genCollection(stop, svc, stopSeq, svcSeq, runId, sid, dt, useContainers=false, itemTypes=[], trackTrace=false, quantities=false) {
   const extId  = `col_${sid}_${dt}_${stopSeq}_${svcSeq}`;
   const stopId = escX(stop.customerName);
   return `
@@ -1813,7 +1849,7 @@ function genCollection(stop, svc, stopSeq, svcSeq, runId, sid, dt, useContainers
         <Status>New</Status>
         <CollectionType>${svc.isInternalTransfer ? 'InternalTransfer' : escX(svc.collectionType || 'Collection')}</CollectionType>${svc.isMandatory ? `
         <IsMandatory>true</IsMandatory>` : ''}
-        <AllowCollectingUnknownItems>${svc.allowUnknown ? 'true' : 'false'}</AllowCollectingUnknownItems>${itemsBlock(svc,extId,useContainers,itemTypes,trackTrace)}${genActions(svc,'col')}
+        <AllowCollectingUnknownItems>${svc.allowUnknown ? 'true' : 'false'}</AllowCollectingUnknownItems>${itemsBlock(svc,extId,useContainers,itemTypes,trackTrace,quantities)}${genActions(svc,'col')}
       </CollectionImport>`;
 }
 
@@ -2114,10 +2150,12 @@ function resetApp() {
   document.getElementById('runItemTypes').checked = false;
   document.getElementById('runTrackTrace').checked = false;
   document.getElementById('runAllServiceTypes').checked = false;
+  document.getElementById('runQuantities').checked = false;
   if (S.customXml) exitXmlEdit();
   onLongDistanceChange();
   onItemTypesChange();
   onAllServiceTypesChange();
+  onQuantitiesChange();
   document.getElementById('site-coords-wrap').style.display = 'none';
   document.getElementById('p1-warn').style.display = 'none';
   document.getElementById('api-response').style.display = 'none';
