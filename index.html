@@ -428,7 +428,7 @@
               <input type="checkbox" id="runBundles" onchange="onBundlesChange()" style="accent-color:#19427C;width:14px;height:14px"/>
               <label for="runBundles" style="font-size:12px;font-weight:600;color:#34495e;cursor:pointer">Bundles</label>
             </div>
-            <div id="bundle-hint" style="display:none;font-size:9.5px;line-height:1.3;color:#95a5a6;margin-top:2px;padding-left:2px">A third of the run's items join a bundle; two bundles past 10 items</div>
+            <div id="bundle-hint" style="display:none;font-size:9.5px;line-height:1.3;color:#95a5a6;margin-top:2px;padding-left:2px">A third of the run's delivery items join a bundle; two bundles past 10 items</div>
             <div id="qty-hint" style="display:none;font-size:9.5px;line-height:1.3;color:#95a5a6;margin-top:2px;padding-left:2px">Items get an ExpectedQuantity of 2&#8211;5; containers and serialised items stay at 1</div>
             <div class="allow-unknown-row" style="margin-top:4px">
               <input type="checkbox" id="runAllServiceTypes" onchange="onAllServiceTypesChange()" style="accent-color:#19427C;width:14px;height:14px"/>
@@ -939,11 +939,12 @@ function quantityXml(itemExtId, enabled, isContainer, hasSerial) {
 }
 
 // ── Bundles (BundleId, new in StandardImport v4.20) ────────
-// A bundle groups items across the whole run, so unlike the other generated
+// A bundle groups delivery items across the run, so unlike the other generated
 // fields this one cannot be decided per item: the share is worked out once the
-// full item list is known, then looked up while each service is written.
-const BUNDLE_SHARE    = 3;    // one item in N joins a bundle
-const BUNDLE_SPLIT_AT = 10;   // past this many items, use two bundles
+// full delivery item list is known, then looked up while each service is written.
+// Collections never get one - in Chronos a bundle is a delivery-side concept.
+const BUNDLE_SHARE    = 3;    // one delivery item in N joins a bundle
+const BUNDLE_SPLIT_AT = 10;   // past this many delivery items, use two bundles
 
 function onBundlesChange() {
   document.getElementById('bundle-hint').style.display =
@@ -953,14 +954,11 @@ function onBundlesChange() {
 function useBundles() {
   return document.getElementById('runBundles').checked;
 }
-// Every item ExternalId the run will emit, in the order the services are written.
+// Delivery item ExternalIds, in the order the services are written. Bundles are
+// a delivery-side concept in Chronos, so collection items are left out.
 // IT deliveries take their item count from the source collection, as itemsBlock_IT does.
-function allItemIds(allDel, allCol, colInfoMap, sid, dt) {
+function bundleCandidateIds(allDel, colInfoMap, sid, dt) {
   const ids = [];
-  allCol.forEach(({ svc, stopSeq, svcSeq }) => {
-    const ext = `col_${sid}_${dt}_${stopSeq}_${svcSeq}`;
-    for (let i = 1; i <= svc.items; i++) ids.push(`item_${ext}_${i}`);
-  });
   allDel.forEach(({ svc, stopSeq, svcSeq }) => {
     const ext = `del_${sid}_${dt}_${stopSeq}_${svcSeq}`;
     const src = svc.internalTransferSrcId ? colInfoMap[svc.internalTransferSrcId] : null;
@@ -970,7 +968,7 @@ function allItemIds(allDel, allCol, colInfoMap, sid, dt) {
   return ids;
 }
 function planBundles(allDel, allCol, colInfoMap, sid, dt) {
-  const ids = allItemIds(allDel, allCol, colInfoMap, sid, dt);
+  const ids = bundleCandidateIds(allDel, colInfoMap, sid, dt);
   if (ids.length < 2) return null;                 // a bundle of one is pointless
   let picked = ids.filter((_, i) => i % BUNDLE_SHARE === 0);
   if (picked.length < 2) picked = ids.slice(0, 2); // keep at least a real pair
@@ -1659,16 +1657,22 @@ ${runXml}${svcBlock}
 }
 
 /* Helpers for XML generation */
+// Every Address child is minOccurs="0", so a field the geocoder did not return
+// is left out rather than written empty: <Zip></Zip> is not the same as absent,
+// and an empty string is the kind of thing an import can take badly.
 function addrBlock(stop) {
   const ap = stop.addrParsed;
   if (!ap.street && !ap.city) return '';
-  const street = (ap.street+(ap.number?' '+ap.number:'')).trim();
-  return `\n        <Address>
-          <Street01>${escX(street)}</Street01>
-          <Zip>${escX(ap.zip)}</Zip>
-          <City>${escX(ap.city)}</City>
-          <Country>${escX(ap.country)}</Country>
-        </Address>`;
+  const street = (ap.street + (ap.number ? ' ' + ap.number : '')).trim();
+  const parts = [
+    ['Street01', street],
+    ['Zip',      (ap.zip     || '').trim()],
+    ['City',     (ap.city    || '').trim()],
+    ['Country',  (ap.country || '').trim()],
+  ].filter(([, v]) => v)
+   .map(([tag, v]) => `\n          <${tag}>${escX(v)}</${tag}>`)
+   .join('');
+  return parts ? `\n        <Address>${parts}\n        </Address>` : '';
 }
 
 // AvailablePaymentsListImport — placed between Amount and Currency per user spec
@@ -2730,9 +2734,16 @@ async function sendToAPI() {
       resEl.innerHTML = `&#9989; <strong>${res.status} ${res.statusText}</strong> — Import accepted by <em>${tenant.label}</em>.<br/>
         <span style="font-size:11px;word-break:break-all">${escHtml(text||'(no body)')}</span>`;
     } else {
+      // 401/403 is almost always the token: say so, and show which environment
+      // and URL it went to, since a token for one tenant fails on another.
+      const authHint = (res.status === 401 || res.status === 403)
+        ? `<div style="margin-top:5px;font-size:11px">&#128273; The token was rejected. Check it is the one for
+             <strong>${escHtml(tenant.label)}</strong> and has not expired — a token from another environment
+             gives exactly this.</div>` : '';
       resEl.className = 'api-response err';
       resEl.innerHTML = `&#10060; <strong>HTTP ${res.status} ${res.statusText}</strong> — ${escHtml(tenant.label)}<br/>
-        <span style="font-size:11px;word-break:break-all">${escHtml(text||'(no body)')}</span>`;
+        <span style="font-size:10.5px;color:#7f8c8d;word-break:break-all">${escHtml(requestUrl)}</span><br/>
+        <span style="font-size:11px;word-break:break-all">${escHtml(text||'(no body)')}</span>${authHint}`;
     }
   } catch (err) {
     if (err.name === 'AbortError') {
