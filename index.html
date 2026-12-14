@@ -424,6 +424,11 @@
               <input type="checkbox" id="runQuantities" onchange="onQuantitiesChange()" style="accent-color:#19427C;width:14px;height:14px"/>
               <label for="runQuantities" style="font-size:12px;font-weight:600;color:#34495e;cursor:pointer">Quantities</label>
             </div>
+            <div class="allow-unknown-row" style="margin-top:4px">
+              <input type="checkbox" id="runBundles" onchange="onBundlesChange()" style="accent-color:#19427C;width:14px;height:14px"/>
+              <label for="runBundles" style="font-size:12px;font-weight:600;color:#34495e;cursor:pointer">Bundles</label>
+            </div>
+            <div id="bundle-hint" style="display:none;font-size:9.5px;line-height:1.3;color:#95a5a6;margin-top:2px;padding-left:2px">A third of the run's items join a bundle; two bundles past 10 items</div>
             <div id="qty-hint" style="display:none;font-size:9.5px;line-height:1.3;color:#95a5a6;margin-top:2px;padding-left:2px">Items get an ExpectedQuantity of 2&#8211;5; containers and serialised items stay at 1</div>
             <div class="allow-unknown-row" style="margin-top:4px">
               <input type="checkbox" id="runAllServiceTypes" onchange="onAllServiceTypesChange()" style="accent-color:#19427C;width:14px;height:14px"/>
@@ -931,6 +936,54 @@ function quantityFor(itemExtId, enabled, isContainer, hasSerial) {
 function quantityXml(itemExtId, enabled, isContainer, hasSerial) {
   const q = quantityFor(itemExtId, enabled, isContainer, hasSerial);
   return q ? `\n            <ExpectedQuantity>${q}</ExpectedQuantity>` : '';
+}
+
+// ── Bundles (BundleId, new in StandardImport v4.20) ────────
+// A bundle groups items across the whole run, so unlike the other generated
+// fields this one cannot be decided per item: the share is worked out once the
+// full item list is known, then looked up while each service is written.
+const BUNDLE_SHARE    = 3;    // one item in N joins a bundle
+const BUNDLE_SPLIT_AT = 10;   // past this many items, use two bundles
+
+function onBundlesChange() {
+  document.getElementById('bundle-hint').style.display =
+    document.getElementById('runBundles').checked ? '' : 'none';
+  if (S.step === 3) buildXML();
+}
+function useBundles() {
+  return document.getElementById('runBundles').checked;
+}
+// Every item ExternalId the run will emit, in the order the services are written.
+// IT deliveries take their item count from the source collection, as itemsBlock_IT does.
+function allItemIds(allDel, allCol, colInfoMap, sid, dt) {
+  const ids = [];
+  allCol.forEach(({ svc, stopSeq, svcSeq }) => {
+    const ext = `col_${sid}_${dt}_${stopSeq}_${svcSeq}`;
+    for (let i = 1; i <= svc.items; i++) ids.push(`item_${ext}_${i}`);
+  });
+  allDel.forEach(({ svc, stopSeq, svcSeq }) => {
+    const ext = `del_${sid}_${dt}_${stopSeq}_${svcSeq}`;
+    const src = svc.internalTransferSrcId ? colInfoMap[svc.internalTransferSrcId] : null;
+    const n   = src ? src.items : svc.items;
+    for (let i = 1; i <= n; i++) ids.push(`item_${ext}_${i}`);
+  });
+  return ids;
+}
+function planBundles(allDel, allCol, colInfoMap, sid, dt) {
+  const ids = allItemIds(allDel, allCol, colInfoMap, sid, dt);
+  if (ids.length < 2) return null;                 // a bundle of one is pointless
+  let picked = ids.filter((_, i) => i % BUNDLE_SHARE === 0);
+  if (picked.length < 2) picked = ids.slice(0, 2); // keep at least a real pair
+  let count = ids.length > BUNDLE_SPLIT_AT ? 2 : 1;
+  if (picked.length < count * 2) count = 1;        // never leave a bundle with one item
+  const map = {};
+  picked.forEach((id, k) => { map[id] = `BND_${dt}_${(k % count) + 1}`; });
+  return map;
+}
+// <BundleId> sits right after <IsContainer>, before <InternalTransferExternalId>.
+function bundleXml(itemExtId, bundles) {
+  const b = bundles && bundles[itemExtId];
+  return b ? `\n            <BundleId>${escX(b)}</BundleId>` : '';
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -1571,14 +1624,18 @@ function buildXML() {
     });
   });
 
+  // Bundles span the whole run, so the plan is worked out once the full item
+  // list is known — after colInfoMap, which IT deliveries take their count from.
+  const bundles = useBundles() ? planBundles(allDel, allCol, colInfoMap, sid, dt) : null;
+
   // ⚠ XSD order: CollectionListImport BEFORE DeliveryListImport
   let colBlock = '', delBlock = '';
   if (allCol.length) {
-    const body = allCol.map(({ stop,svc,stopSeq,svcSeq }) => genCollection(stop,svc,stopSeq,svcSeq,runExtId,sid,dt,useContainers,itemTypes,trackTrace,quantities)).join('');
+    const body = allCol.map(({ stop,svc,stopSeq,svcSeq }) => genCollection(stop,svc,stopSeq,svcSeq,runExtId,sid,dt,useContainers,itemTypes,trackTrace,quantities,bundles)).join('');
     colBlock = `\n    <CollectionListImport>${body}\n    </CollectionListImport>`;
   }
   if (allDel.length) {
-    const body = allDel.map(({ stop,svc,stopSeq,svcSeq }) => genDelivery(stop,svc,stopSeq,svcSeq,runExtId,sid,dt,colInfoMap,useContainers,itemTypes,trackTrace,quantities)).join('');
+    const body = allDel.map(({ stop,svc,stopSeq,svcSeq }) => genDelivery(stop,svc,stopSeq,svcSeq,runExtId,sid,dt,colInfoMap,useContainers,itemTypes,trackTrace,quantities,bundles)).join('');
     delBlock = `\n    <DeliveryListImport>${body}\n    </DeliveryListImport>`;
   }
 
@@ -1723,7 +1780,7 @@ function genActions(svc, type) {
   return xml ? `\n        <Actions>${xml}\n        </Actions>` : '';
 }
 
-function itemsBlock(svc, extId, useContainers=false, itemTypes=[], trackTrace=false, quantities=false) {
+function itemsBlock(svc, extId, useContainers=false, itemTypes=[], trackTrace=false, quantities=false, bundles=null) {
   let xml='';
   const withContainer = useContainers && svc.items > 1;
   const ctnId = `item_${extId}_1`;
@@ -1735,23 +1792,24 @@ function itemsBlock(svc, extId, useContainers=false, itemTypes=[], trackTrace=fa
     const typeXml   = itemTypeXml(itemExtId, itemTypes);
     const ttXml     = trackTraceXml(itemExtId, trackTrace);
     const qtyXml    = quantityXml(itemExtId, quantities, isCtn, !!serial);
+    const bndXml    = bundleXml(itemExtId, bundles);
     if (isCtn)
       xml+=`\n          <ItemImport>
             <ExternalId>${itemExtId}</ExternalId>${serXml}
             <Status>New</Status>${typeXml}${ttXml}${qtyXml}
-            <IsContainer>true</IsContainer>
+            <IsContainer>true</IsContainer>${bndXml}
           </ItemImport>`;
     else if (withContainer)
       xml+=`\n          <ItemImport>
             <ExternalId>${itemExtId}</ExternalId>${serXml}
             <Status>New</Status>${typeXml}${ttXml}${qtyXml}
             <Container>${ctnId}</Container>
-            <IsContainer>false</IsContainer>
+            <IsContainer>false</IsContainer>${bndXml}
           </ItemImport>`;
     else
       xml+=`\n          <ItemImport>
             <ExternalId>${itemExtId}</ExternalId>${serXml}
-            <Status>New</Status>${typeXml}${ttXml}${qtyXml}
+            <Status>New</Status>${typeXml}${ttXml}${qtyXml}${bndXml}
           </ItemImport>`;
   }
   return `\n        <ItemListImport>${xml}\n        </ItemListImport>`;
@@ -1763,7 +1821,7 @@ function itemsBlock(svc, extId, useContainers=false, itemTypes=[], trackTrace=fa
 // — one container in the collection, one in the delivery — under the same
 // identity, and the backend would bind the child to the wrong container.
 // The link back to the collection is carried by InternalTransferExternalId.
-function itemsBlock_IT(delExtId, colExtId, colItems, useContainers=false, itemTypes=[], trackTrace=false, quantities=false) {
+function itemsBlock_IT(delExtId, colExtId, colItems, useContainers=false, itemTypes=[], trackTrace=false, quantities=false, bundles=null) {
   let xml='';
   const withContainer = useContainers && colItems > 1;
   const ctnId = `item_${delExtId}_1`;
@@ -1775,11 +1833,12 @@ function itemsBlock_IT(delExtId, colExtId, colItems, useContainers=false, itemTy
     const typeXml   = itemTypeXml(itemExtId, itemTypes);
     const ttXml     = trackTraceXml(itemExtId, trackTrace);
     const qtyXml    = quantityXml(itemExtId, quantities, isCtn, !!serial);
+    const bndXml    = bundleXml(itemExtId, bundles);
     if (isCtn)
       xml+=`\n          <ItemImport>
             <ExternalId>${itemExtId}</ExternalId>${serXml}
             <Status>New</Status>${typeXml}${ttXml}${qtyXml}
-            <IsContainer>true</IsContainer>
+            <IsContainer>true</IsContainer>${bndXml}
             <InternalTransferExternalId>${escX(colExtId)}</InternalTransferExternalId>
           </ItemImport>`;
     else if (withContainer)
@@ -1787,13 +1846,13 @@ function itemsBlock_IT(delExtId, colExtId, colItems, useContainers=false, itemTy
             <ExternalId>${itemExtId}</ExternalId>${serXml}
             <Status>New</Status>${typeXml}${ttXml}${qtyXml}
             <Container>${ctnId}</Container>
-            <IsContainer>false</IsContainer>
+            <IsContainer>false</IsContainer>${bndXml}
             <InternalTransferExternalId>${escX(colExtId)}</InternalTransferExternalId>
           </ItemImport>`;
     else
       xml+=`\n          <ItemImport>
             <ExternalId>${itemExtId}</ExternalId>${serXml}
-            <Status>New</Status>${typeXml}${ttXml}${qtyXml}
+            <Status>New</Status>${typeXml}${ttXml}${qtyXml}${bndXml}
             <InternalTransferExternalId>${escX(colExtId)}</InternalTransferExternalId>
           </ItemImport>`;
   }
@@ -1801,11 +1860,11 @@ function itemsBlock_IT(delExtId, colExtId, colItems, useContainers=false, itemTy
 }
 
 // DeliveryImport — XSD order
-function genDelivery(stop, svc, stopSeq, svcSeq, runId, sid, dt, colInfoMap={}, useContainers=false, itemTypes=[], trackTrace=false, quantities=false) {
+function genDelivery(stop, svc, stopSeq, svcSeq, runId, sid, dt, colInfoMap={}, useContainers=false, itemTypes=[], trackTrace=false, quantities=false, bundles=null) {
   const extId  = `del_${sid}_${dt}_${stopSeq}_${svcSeq}`;
   const stopId = escX(stop.customerName);
   const itSrc  = svc.internalTransferSrcId ? colInfoMap[svc.internalTransferSrcId] : null;
-  const items  = itSrc ? itemsBlock_IT(extId, itSrc.extId, itSrc.items, useContainers, itemTypes, trackTrace, quantities) : itemsBlock(svc, extId, useContainers, itemTypes, trackTrace, quantities);
+  const items  = itSrc ? itemsBlock_IT(extId, itSrc.extId, itSrc.items, useContainers, itemTypes, trackTrace, quantities, bundles) : itemsBlock(svc, extId, useContainers, itemTypes, trackTrace, quantities, bundles);
   return `
       <DeliveryImport>
         <SiteId>${escX(sid)}</SiteId>
@@ -1828,7 +1887,7 @@ function genDelivery(stop, svc, stopSeq, svcSeq, runId, sid, dt, colInfoMap={}, 
 }
 
 // CollectionImport — XSD order (AllowCollectingUnknownItems after CollectionType)
-function genCollection(stop, svc, stopSeq, svcSeq, runId, sid, dt, useContainers=false, itemTypes=[], trackTrace=false, quantities=false) {
+function genCollection(stop, svc, stopSeq, svcSeq, runId, sid, dt, useContainers=false, itemTypes=[], trackTrace=false, quantities=false, bundles=null) {
   const extId  = `col_${sid}_${dt}_${stopSeq}_${svcSeq}`;
   const stopId = escX(stop.customerName);
   return `
@@ -1849,7 +1908,7 @@ function genCollection(stop, svc, stopSeq, svcSeq, runId, sid, dt, useContainers
         <Status>New</Status>
         <CollectionType>${svc.isInternalTransfer ? 'InternalTransfer' : escX(svc.collectionType || 'Collection')}</CollectionType>${svc.isMandatory ? `
         <IsMandatory>true</IsMandatory>` : ''}
-        <AllowCollectingUnknownItems>${svc.allowUnknown ? 'true' : 'false'}</AllowCollectingUnknownItems>${itemsBlock(svc,extId,useContainers,itemTypes,trackTrace,quantities)}${genActions(svc,'col')}
+        <AllowCollectingUnknownItems>${svc.allowUnknown ? 'true' : 'false'}</AllowCollectingUnknownItems>${itemsBlock(svc,extId,useContainers,itemTypes,trackTrace,quantities,bundles)}${genActions(svc,'col')}
       </CollectionImport>`;
 }
 
@@ -1857,17 +1916,17 @@ function genCollection(stop, svc, stopSeq, svcSeq, runId, sid, dt, useContainers
 // XML VALIDATION (internal)
 // ══════════════════════════════════════════════════════════════
 const ACT_XSD_ORDER  = ['TakeAPictureImport','SignatureImport','ChargeOfDelivery','ProofOfPresence','Comment','Asset','Questionnaire','PinCode','ScanDocument','OpenLink'];
-const DEL_FIELD_ORDER = ['SiteId','OperationType','ExternalId','RunId','Sequence','CustomerName','PTA','StopId','StopName','Address','GPSPoints','Status','DeliveryType','IsMandatory','ItemListImport','Actions'];
+const DEL_FIELD_ORDER = ['CompanyId','RegionId','SiteId','OperationType','ExternalId','CorrelationId','RunId','Sequence','CustomerName','ContactName','ContactPhone','Description','AlertEmailList','PTA','Remarks','StopExternalId','StopId','StopDescription','StopName','AddressStop','GPSPointsStop','ADRType','ScanItems','AllowMultiDelivery','AllowPartialDelivery','AllowPartialLoad','SuperMandatory','PreacceptService','Address','GPSPoints','TimeWindows','Status','DeliveryType','Subsector','NumberPackages','ItemsToLoad','Sender','Receiver','Weight','IsMandatory','ADRPoints','ShipperReference','RequireItemExternalId','RequireItemDescription','DefaultItemDescription','RequireItemPicture','MaxPictures','MinPictures','RequireItemQuantity','DefaultItemQuantity','DefaultDeliveryOption','CurrentDeliveryOption','ArrivingDistanceThreshold','ArrivingRemainingStopsThreshold','Instructions','LoadingInstructions','ArrivedAtStopInstructions','InstructionsBeforeScanning','InstructionsAfterScanning','StopSelectedEnRouteInstructions','AdditionalInfo','AllowDeliveringUnknownItems','CustomerId','Order','OrderType','Origin','RequireItemWeight','RequireItemType','DefaultItemType','ServiceTime','StopTime','AutoDetectItemTypeByParsingRules','ServiceIconListImport','TagsListImport','TemperatureControls','ItemListImport','Actions','DeliveryOptionListImport','ItemAvailableTagsListImport','AssetTypeList'];
 // NB: in CollectionImport IsMandatory comes BEFORE AllowCollectingUnknownItems,
 // unlike DeliveryImport where it simply follows DeliveryType.
-const COL_FIELD_ORDER = ['SiteId','OperationType','ExternalId','RunId','Sequence','CustomerName','PTA','StopId','StopName','Address','GPSPoints','Status','CollectionType','IsMandatory','AllowCollectingUnknownItems','ItemListImport','Actions'];
+const COL_FIELD_ORDER = ['CompanyId','RegionId','SiteId','OperationType','ExternalId','CorrelationId','RunId','Sequence','CustomerName','ContactName','ContactPhone','Description','AlertEmailList','PTA','Remarks','AddressStop','GPSPointsStop','StopExternalId','StopId','StopDescription','StopName','ADRType','ScanItems','AllowPartialCollection','SuperMandatory','Address','GPSPoints','TimeWindows','Status','CollectionType','Subsector','NumberPackages','EstimatedPackagesToCollect','PackagesToCollect','EstimatedItemsToCollect','ItemsToCollect','Sender','Receiver','Weight','IsMandatory','RestrictedItemList','AllowCollectingUnknownItems','ADRPoints','ShipperReference','RequireItemExternalId','RequireItemDescription','DefaultItemDescription','RequireItemPicture','MaxPictures','MinPictures','RequireItemQuantity','DefaultItemQuantity','RequireUnitType','DefaultUnitType','ArrivingDistanceThreshold','ArrivingRemainingStopsThreshold','Instructions','ArrivedAtStopInstructions','InstructionsBeforeScanning','InstructionsAfterScanning','StopSelectedEnRouteInstructions','AdditionalInfo','CustomerId','AllowReportCollectionWithoutItems','AutoAcceptCollectionEnRoute','Order','OrderType','Origin','GenerateInternalTransfer','RequireItemWeight','RequireItemType','DefaultItemType','ServiceTime','StopTime','AutoDetectItemTypeByParsingRules','UnitTypeList','ServiceIconListImport','TagsListImport','TemperatureControls','ItemListImport','Actions','ItemAvailableTagsListImport','AssetTypeList'];
 const SVC_LIST_ORDER  = ['CollectionListImport','DeliveryListImport'];
 // ItemImport xs:sequence (StandardImport v4.17), shared by deliveries and
 // collections apart from GenerateInternalTransfer / InternalTransferExternalId.
-const ITEM_FIELD_ORDER = ['ExternalId','ArticleId','ProductId','GTIN','SKU','Serial','Description','Weight','Volume','Dimensions','UnitType','Status','UpdateDate','ReadingType','ItemType','AdditionalInfo','ADRType','ADRPoints','TracknTrace','ExpectedQuantity','Required','Container','Box','WarehouseInformation','IsContainer','GenerateInternalTransfer','LoadingExpectedQuantity','InternalTransferExternalId','LoadScanType','ItemIconListImport','TemperatureControls'];
+const ITEM_FIELD_ORDER = ['ExternalId','CorrelationId','ArticleId','ProductId','GTIN','SKU','Serial','Description','Weight','Volume','Dimensions','UnitType','Status','UpdateDate','ReadingType','ItemType','AdditionalInfo','ADRType','ADRPoints','TracknTrace','ExpectedQuantity','Required','Container','Box','WarehouseInformation','IsContainer','BundleId','GenerateInternalTransfer','LoadingExpectedQuantity','InternalTransferExternalId','LoadScanType','ItemIconListImport','TemperatureControls','TagsListImport','AssetTypeList'];
 // RunImport xs:sequence (StandardImport v4.17). Only the elements this app can
 // emit need to be listed, but keeping the full order makes misplacement obvious.
-const RUN_FIELD_ORDER = ['CompanyId','RegionId','SiteId','DestinationSite','OperationType','ExternalId','Name','Description','Scancode','RunDate','PlannedDate','Status','Mandatory','Resequence','Driver','Vehicle','TotalADRPoints','RunType','UnloadProcess','TransferLevel','StealLevel','ShowStealConfirmationPopup','InitialPin','RunEndDate','PlannedFinishDate','TourId','TourType','TheoreticalKM','RealKM','TheoreticalStartOfLoading','TheoreticalEndOfLoading','PlannedEndOfLoadingDate','TheoreticalPrice','RateId','DefaultSubcontractorId','ExternalRateId','LoadingProcess','TagsListImport','AcceptRun','BeforeUnload','StartOfRun','EndOfRun','LoadRun'];
+const RUN_FIELD_ORDER = ['CompanyId','RegionId','SiteId','DestinationSite','OperationType','ExternalId','Name','Description','Scancode','RunDate','PlannedDate','Status','Mandatory','Resequence','Driver','Vehicle','TotalADRPoints','RunType','UnloadProcess','TransferLevel','StealLevel','ShowStealConfirmationPopup','InitialPin','RunEndDate','PlannedFinishDate','TourId','TourType','TheoreticalKM','RealKM','TheoreticalStartOfLoading','TheoreticalEndOfLoading','PlannedEndOfLoadingDate','TheoreticalPrice','RateId','DefaultSubcontractorId','ExternalRateId','LoadingProcess','TagsListImport','AcceptRun','ReloadRun','BeforeUnload','StartOfRun','EndOfRun','LoadRun','TemperatureControls','AssetTypeList'];
 
 function checkOrder(children, expected, ctx) {
   const errors=[]; let lastIdx=-1;
@@ -2151,11 +2210,13 @@ function resetApp() {
   document.getElementById('runTrackTrace').checked = false;
   document.getElementById('runAllServiceTypes').checked = false;
   document.getElementById('runQuantities').checked = false;
+  document.getElementById('runBundles').checked = false;
   if (S.customXml) exitXmlEdit();
   onLongDistanceChange();
   onItemTypesChange();
   onAllServiceTypesChange();
   onQuantitiesChange();
+  onBundlesChange();
   document.getElementById('site-coords-wrap').style.display = 'none';
   document.getElementById('p1-warn').style.display = 'none';
   document.getElementById('api-response').style.display = 'none';
