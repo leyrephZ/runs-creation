@@ -428,6 +428,11 @@
               <input type="checkbox" id="runBundles" onchange="onBundlesChange()" style="accent-color:#19427C;width:14px;height:14px"/>
               <label for="runBundles" style="font-size:12px;font-weight:600;color:#34495e;cursor:pointer">Bundles</label>
             </div>
+            <div class="allow-unknown-row" style="margin-top:4px">
+              <input type="checkbox" id="runDeliveryOptions" onchange="onDeliveryOptionsChange()" style="accent-color:#19427C;width:14px;height:14px"/>
+              <label for="runDeliveryOptions" style="font-size:12px;font-weight:600;color:#34495e;cursor:pointer">Delivery options</label>
+            </div>
+            <div id="delopt-hint" style="display:none;font-size:9.5px;line-height:1.3;color:#95a5a6;margin-top:2px;padding-left:2px">All six options on every delivery, each with its own actions</div>
             <div id="bundle-hint" style="display:none;font-size:9.5px;line-height:1.3;color:#95a5a6;margin-top:2px;padding-left:2px">A third of the run's delivery items join a bundle; two bundles past 10 items</div>
             <div id="qty-hint" style="display:none;font-size:9.5px;line-height:1.3;color:#95a5a6;margin-top:2px;padding-left:2px">Items get an ExpectedQuantity of 2&#8211;5; containers and serialised items stay at 1</div>
             <div class="allow-unknown-row" style="margin-top:4px">
@@ -982,6 +987,120 @@ function planBundles(allDel, allCol, colInfoMap, sid, dt) {
 function bundleXml(itemExtId, bundles) {
   const b = bundles && bundles[itemExtId];
   return b ? `\n            <BundleId>${escX(b)}</BundleId>` : '';
+}
+
+// ── Delivery options ───────────────────────────────────────
+// The six DeliveryOptionType values. Locker, AlternativeAddress and ParcelShop
+// send the parcel somewhere else, so they carry an address and coordinates;
+// Neighbour, SafePlace and Box stay at the stop and do not. Each one gets the
+// actions a driver would realistically need to evidence it.
+const DELIVERY_OPTIONS = [
+  { type:'Neighbour',          address:false, name:'Neighbour',
+    questionnaire:{ title:'Neighbour details', inputs:[
+      { id:'NEIGHBOUR_NAME',    title:'Neighbour name' },
+      { id:'NEIGHBOUR_ADDRESS', title:'Neighbour address' },
+      { id:'NEIGHBOUR_DETAILS', title:'Details' },
+    ]}},
+  { type:'SafePlace',          address:false, name:'Safe place',     picture:true },
+  { type:'Box',                address:false, name:'Box',            picture:true },
+  { type:'AlternativeAddress', address:true,  name:'Alternative address', picture:true,
+    questionnaire:{ title:'Alternative address details', inputs:[
+      { id:'ALT_ADDRESS_DETAILS', title:'Give more details' },
+    ]}},
+  { type:'ParcelShop',         address:true,  name:'Parcel shop',    signature:true },
+  { type:'Locker',             address:true,  name:'Locker',         picture:true },
+];
+
+function onDeliveryOptionsChange() {
+  document.getElementById('delopt-hint').style.display =
+    document.getElementById('runDeliveryOptions').checked ? '' : 'none';
+  if (S.step === 3) buildXML();
+}
+function useDeliveryOptions() {
+  return document.getElementById('runDeliveryOptions').checked;
+}
+
+// An address a couple of doors down from the stop: same street, city and
+// postcode, so nothing looks out of place. It does not need to exist.
+// Locker, AlternativeAddress and ParcelShop are meaningless without one, so when
+// reverse geocoding gave us nothing a plainly synthetic street is used instead.
+function nearbyAddress(stop, bump) {
+  const ap  = stop.addrParsed || {};
+  const num = parseInt(ap.number, 10);
+  const street = (ap.street || '').trim();
+  const parts = [
+    ['Street01', street ? street + (Number.isFinite(num) ? ` ${num + bump}` : ` ${bump}`)
+                        : `${stop.customerName || 'Stop'} street ${bump}`],
+    ['Zip',      (ap.zip     || '').trim()],
+    ['City',     (ap.city    || '').trim()],
+    ['Country',  (ap.country || '').trim()],
+  ].filter(([, v]) => v && v.trim());
+  return parts.map(([t, v]) => `\n              <${t}>${escX(v.trim())}</${t}>`).join('');
+}
+
+// Actions inside a DeliveryOption follow the same xs:sequence as service
+// actions, so a picture is written before a questionnaire.
+function deliveryOptionActions(opt) {
+  let xml = '', seq = 1;
+  if (opt.picture)
+    xml += `\n              <TakeAPictureImport>
+                <IsMandatory>false</IsMandatory>
+                <Sequence>${seq++}</Sequence>
+                <MinImages>1</MinImages>
+                <MaxImages>4</MaxImages>
+                <ActionTitle>Take a picture</ActionTitle>
+              </TakeAPictureImport>`;
+  if (opt.signature)
+    xml += `\n              <SignatureImport>
+                <IsMandatory>false</IsMandatory>
+                <Sequence>${seq++}</Sequence>
+                <RequireName>Mandatory</RequireName>
+                <RequireEmail>Optional</RequireEmail>
+                <RequireSignature>Mandatory</RequireSignature>
+                <RequireID>Optional</RequireID>
+                <RequireSignatureOnPaper>Disabled</RequireSignatureOnPaper>
+                <RequireSignaturePicture>Disabled</RequireSignaturePicture>
+                <ActionTitle>Signature</ActionTitle>
+              </SignatureImport>`;
+  if (opt.questionnaire) {
+    const inputs = opt.questionnaire.inputs.map(q => `
+                  <QuestionnaireInputImport>
+                    <Title>${escX(q.title)}</Title>
+                    <ExternalId>${escX(q.id)}</ExternalId>
+                    <OutputFormatData>String</OutputFormatData>
+                    <RequireOutputData>Optional</RequireOutputData>
+                    <Keyboard>Text</Keyboard>
+                  </QuestionnaireInputImport>`).join('');
+    xml += `\n              <Questionnaire>
+                <IsMandatory>false</IsMandatory>
+                <Sequence>${seq++}</Sequence>
+                <ActionTitle>${escX(opt.questionnaire.title)}</ActionTitle>
+                <QuestionnaireInputListImport>${inputs}
+                </QuestionnaireInputListImport>
+              </Questionnaire>`;
+  }
+  return xml ? `\n            <Actions>${xml}\n            </Actions>` : '';
+}
+
+// <DeliveryOptionListImport> comes after <Actions> in the DeliveryImport sequence.
+function deliveryOptionsXml(stop, enabled) {
+  if (!enabled) return '';
+  const body = DELIVERY_OPTIONS.map((opt, i) => {
+    const addr = opt.address ? nearbyAddress(stop, 2 + i % 2) : '';
+    const altAddr = addr ? `\n            <AlternativeAddress>${addr}\n            </AlternativeAddress>` : '';
+    const gps = opt.address ? `\n            <GPSPointsAlternativeAddress>
+              <Latitude>${(stop.lat + 0.0005).toFixed(6)}</Latitude>
+              <Longitude>${(stop.lng + 0.0005).toFixed(6)}</Longitude>
+              <GeofencingThreshold>50</GeofencingThreshold>
+            </GPSPointsAlternativeAddress>` : '';
+    return `\n          <DeliveryOption>
+            <DeliveryOpType>${opt.type}</DeliveryOpType>
+            <CustomerName>${escX(opt.name)}</CustomerName>
+            <Sequence>${i + 1}</Sequence>
+            <ShowBeforeIncident>true</ShowBeforeIncident>${altAddr}${gps}${deliveryOptionActions(opt)}
+          </DeliveryOption>`;
+  }).join('');
+  return `\n        <DeliveryOptionListImport>${body}\n        </DeliveryOptionListImport>`;
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -1585,6 +1704,7 @@ function buildXML() {
   const itemTypes     = getItemTypes();
   const trackTrace    = useTrackTrace();
   const quantities    = useQuantities();
+  const delOptions    = useDeliveryOptions();
 
   /* ── RunImport (XSD order) ── */
   const runXml = `  <RunListImport>
@@ -1633,7 +1753,7 @@ function buildXML() {
     colBlock = `\n    <CollectionListImport>${body}\n    </CollectionListImport>`;
   }
   if (allDel.length) {
-    const body = allDel.map(({ stop,svc,stopSeq,svcSeq }) => genDelivery(stop,svc,stopSeq,svcSeq,runExtId,sid,dt,colInfoMap,useContainers,itemTypes,trackTrace,quantities,bundles)).join('');
+    const body = allDel.map(({ stop,svc,stopSeq,svcSeq }) => genDelivery(stop,svc,stopSeq,svcSeq,runExtId,sid,dt,colInfoMap,useContainers,itemTypes,trackTrace,quantities,bundles,delOptions)).join('');
     delBlock = `\n    <DeliveryListImport>${body}\n    </DeliveryListImport>`;
   }
 
@@ -1864,7 +1984,7 @@ function itemsBlock_IT(delExtId, colExtId, colItems, useContainers=false, itemTy
 }
 
 // DeliveryImport — XSD order
-function genDelivery(stop, svc, stopSeq, svcSeq, runId, sid, dt, colInfoMap={}, useContainers=false, itemTypes=[], trackTrace=false, quantities=false, bundles=null) {
+function genDelivery(stop, svc, stopSeq, svcSeq, runId, sid, dt, colInfoMap={}, useContainers=false, itemTypes=[], trackTrace=false, quantities=false, bundles=null, delOptions=false) {
   const extId  = `del_${sid}_${dt}_${stopSeq}_${svcSeq}`;
   const stopId = escX(stop.customerName);
   const itSrc  = svc.internalTransferSrcId ? colInfoMap[svc.internalTransferSrcId] : null;
@@ -1886,7 +2006,7 @@ function genDelivery(stop, svc, stopSeq, svcSeq, runId, sid, dt, colInfoMap={}, 
         </GPSPoints>
         <Status>New</Status>
         <DeliveryType>${escX(svc.deliveryType || 'Delivery')}</DeliveryType>${svc.isMandatory ? `
-        <IsMandatory>true</IsMandatory>` : ''}${items}${genActions(svc,'del')}
+        <IsMandatory>true</IsMandatory>` : ''}${items}${genActions(svc,'del')}${deliveryOptionsXml(stop, delOptions)}
       </DeliveryImport>`;
 }
 
@@ -2215,12 +2335,14 @@ function resetApp() {
   document.getElementById('runAllServiceTypes').checked = false;
   document.getElementById('runQuantities').checked = false;
   document.getElementById('runBundles').checked = false;
+  document.getElementById('runDeliveryOptions').checked = false;
   if (S.customXml) exitXmlEdit();
   onLongDistanceChange();
   onItemTypesChange();
   onAllServiceTypesChange();
   onQuantitiesChange();
   onBundlesChange();
+  onDeliveryOptionsChange();
   document.getElementById('site-coords-wrap').style.display = 'none';
   document.getElementById('p1-warn').style.display = 'none';
   document.getElementById('api-response').style.display = 'none';
